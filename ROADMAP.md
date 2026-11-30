@@ -17,7 +17,7 @@ See `AUTOMATION.md` for the protocol a scheduled run follows. See `DECISIONS.md`
 
 - [x] [locked] Structured logging — `lib/logger.js`, a leveled wrapper over `console` (no new dependency — not `pino`, see `DECISIONS.md`); wired into `index.js` everywhere except the three `console.*` calls inside the hard-boundary functions, which stay untouched on purpose
 - [ ] [locked] Modular `src/` structure (dev notes #1) — extract services/commands/events out of `index.js` incrementally; stays open until every slice below (and any future ones) lands
-  - [ ] [locked] Extract Fortnite shop message formatting into `lib/fortniteShop.js` (pure, unit tested) — first self-contained, boundary-safe slice; `getFortniteShop` in `index.js` now only does the `fetch`/fallback orchestration
+  - [x] [locked] Extract Fortnite shop message formatting into `lib/fortniteShop.js` (pure, unit tested) — first self-contained, boundary-safe slice; `getFortniteShop` in `index.js` now only does the `fetch`/fallback orchestration
   - [ ] [locked] Extract further self-contained pieces (slash-command registration, guild settings persistence, etc.) into `lib/`/`src/` as they're identified — leave `maybeRespondToAddress`/`checkForLull`/`speakWhenClear` and their call sites in `index.js` untouched per `AUTOMATION.md`'s hard boundary until the `[gate]` live-tune item above resolves
 - [ ] [gate] Custom voice — only revisit after the ambient cadence feels right (above). Cartesia Sonic is the pick if/when this becomes a priority (cheap, ~40ms latency, real cloning); currently stays on OpenAI `tts-1` by choice, not because it's blocked
 - [ ] [provisional] Web dashboard (Express status page: active guilds, current prompts, memory counts)

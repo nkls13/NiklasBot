@@ -43,7 +43,7 @@ A single-file Discord bot in `index.js` with ambient voice AI, text chat, and Fo
 ### ❌ Remaining
 
 **#1 Monolithic index.js** *(critical)*
-Everything still lives in one file. Phase 1 refactor (extract services, commands, events into `src/`) is deferred until other features stabilize.
+Mostly still one file. First extraction landed: Fortnite shop message formatting moved to `lib/fortniteShop.js` (pure, unit tested); `index.js` now only does the `fetch`/fallback orchestration around it. Further slices (commands, events, remaining services) are deferred until other features stabilize, and the reply-trigger functions specifically stay in `index.js` untouched until the ambient-cadence `[gate]` item resolves — see `ROADMAP.md`.
 
 **#10 Audio filename collision risk** *(minor)*
 PCM files use millisecond timestamps now — collision risk is negligible but not zero. Can append a random suffix if it ever causes issues.
@@ -71,7 +71,7 @@ Voice memory is cleared on clean stop but not on crash. Low priority since voice
 | 4 | Replace gtts with OpenAI TTS | ✅ Done |
 | 5 | Slash commands only | ✅ Done |
 | 6 | Continuous listening + ambient replies | ✅ Done (untuned — see #17) |
-| 1 | Modular src/ structure | ❌ Pending |
+| 1 | Modular src/ structure | 🔶 Started (Fortnite shop formatting extracted) |
 
 ---
 

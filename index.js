@@ -23,6 +23,7 @@ const { resolveSettings } = require("./lib/settings");
 const { SILENT_TOKEN, isSilent, formatTranscript, pushTranscriptEntry } = require("./lib/voiceReply");
 const { createTextMemoryStore } = require("./lib/textMemoryStore");
 const { createLogger } = require("./lib/logger");
+const { formatShopMessage, formatFallbackMessage, formatUnavailableMessage } = require("./lib/fortniteShop");
 
 const logger = createLogger();
 // maybeRespondToAddress/checkForLull/speakWhenClear keep their raw console.*
@@ -503,6 +504,8 @@ async function askOpenAIText(promptText, guildId) {
   }
 }
 
+// Network fetch lives here; the message formatting itself is pure and
+// lives in lib/fortniteShop.js so it's unit testable without hitting the API.
 async function getFortniteShop() {
   try {
     const apiKey = process.env.FORTNITE_API_KEY;
@@ -516,115 +519,7 @@ async function getFortniteShop() {
     }
 
     const data = await response.json();
-
-    if (!data || !data.data || !data.data.items) {
-      throw new Error('No cosmetics data available');
-    }
-
-    let shopMessage = `**Latest Fortnite Cosmetics**\n`;
-    shopMessage += `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n`;
-
-    const brItems = data.data.items.br || [];
-    const legoItems = data.data.items.lego || [];
-    const carItems = data.data.items.cars || [];
-
-    if (brItems.length > 0) {
-      shopMessage += `**🎮 Battle Royale Items:**\n`;
-      brItems.slice(0, 8).forEach(item => {
-        try {
-          const name = item.name || 'Unknown Item';
-          const type = item.type?.displayValue || 'Cosmetic';
-          const rarity = item.rarity?.displayValue || 'Unknown';
-          const set = item.set?.value || '';
-          const description = item.description || '';
-
-          let priceInfo = '';
-          if (item.price) {
-            priceInfo = ` • ${item.price} V-Bucks`;
-          } else if (item.finalPrice) {
-            priceInfo = ` • ${item.finalPrice} V-Bucks`;
-          } else if (item.regularPrice) {
-            priceInfo = ` • ${item.regularPrice} V-Bucks`;
-          } else {
-            const rarityPrices = {
-              'Common': '500 V-Bucks',
-              'Uncommon': '800 V-Bucks',
-              'Rare': '1,200 V-Bucks',
-              'Epic': '1,500 V-Bucks',
-              'Legendary': '2,000 V-Bucks',
-              'Mythic': '2,500 V-Bucks'
-            };
-            priceInfo = ` • ~${rarityPrices[rarity] || 'Unknown Price'}`;
-          }
-
-          shopMessage += `[${rarity.toUpperCase()}] **${name}**${priceInfo}\n`;
-          shopMessage += `   ${type}${set ? ` • ${set}` : ''}\n`;
-          if (description) shopMessage += `   *${description}*\n`;
-          shopMessage += `\n`;
-        } catch (itemError) {
-          logger.info('Error processing BR item:', itemError);
-        }
-      });
-    }
-
-    if (legoItems.length > 0) {
-      shopMessage += `**LEGO Items:**\n`;
-      legoItems.slice(0, 4).forEach(item => {
-        try {
-          const cosmeticId = item.cosmeticId || 'Unknown';
-          const name = cosmeticId.replace('Character_', '').replace(/_/g, ' ');
-          shopMessage += `• **${name}** • Free (LEGO Fortnite)\n`;
-        } catch (itemError) {
-          logger.info('Error processing LEGO item:', itemError);
-        }
-      });
-      shopMessage += `\n`;
-    }
-
-    if (carItems.length > 0) {
-      shopMessage += `**Vehicle Items:**\n`;
-      carItems.slice(0, 4).forEach(item => {
-        try {
-          const name = item.name || 'Unknown Vehicle';
-          const rarity = item.rarity?.displayValue || 'Unknown';
-
-          let priceInfo = '';
-          if (item.price) {
-            priceInfo = ` • ${item.price} V-Bucks`;
-          } else if (item.finalPrice) {
-            priceInfo = ` • ${item.finalPrice} V-Bucks`;
-          } else if (item.regularPrice) {
-            priceInfo = ` • ${item.regularPrice} V-Bucks`;
-          } else {
-            const vehiclePrices = {
-              'Common': '200 V-Bucks',
-              'Uncommon': '400 V-Bucks',
-              'Rare': '600 V-Bucks',
-              'Epic': '800 V-Bucks',
-              'Legendary': '1,000 V-Bucks'
-            };
-            priceInfo = ` • ~${vehiclePrices[rarity] || 'Unknown Price'}`;
-          }
-
-          shopMessage += `[${rarity.toUpperCase()}] **${name}**${priceInfo}\n`;
-        } catch (itemError) {
-          logger.info('Error processing car item:', itemError);
-        }
-      });
-      shopMessage += `\n`;
-    }
-
-    if (data.data.build) {
-      shopMessage += `**Build:** ${data.data.build.replace(/\\u002B/g, '+')}\n`;
-    }
-    if (data.data.lastAdditions) {
-      shopMessage += `**Last Updated:** ${new Date(data.data.lastAdditions.br).toLocaleString()}\n`;
-    }
-
-    shopMessage += `\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
-    shopMessage += `Use \`/fortnite\` to check again!`;
-
-    return shopMessage;
+    return formatShopMessage(data, logger);
 
   } catch (error) {
     logger.error("Fortnite shop fetch error:", error);
@@ -636,25 +531,14 @@ async function getFortniteShop() {
       if (fallbackResponse.ok) {
         const fallbackData = await fallbackResponse.json();
         if (fallbackData && fallbackData.data) {
-          return `**Fortnite Cosmetics**\n` +
-                 `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-                 `Fallback data available — cosmetics update regularly.\n` +
-                 `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`;
+          return formatFallbackMessage();
         }
       }
     } catch (fallbackError) {
       logger.info("Fallback API also failed:", fallbackError);
     }
 
-    return `**Fortnite Cosmetics**\n` +
-           `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-           `**Unable to fetch cosmetics data**\n\n` +
-           `**Possible reasons:**\n` +
-           `• Fortnite API requires authentication\n` +
-           `• API is temporarily down\n` +
-           `• Network connection issues\n\n` +
-           `**To fix:** Add \`FORTNITE_API_KEY=your_key\` to your .env file\n` +
-           `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`;
+    return formatUnavailableMessage();
   }
 }
 
