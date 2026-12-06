@@ -1018,25 +1018,43 @@ function connectToVoice({ voiceChannel, guildId, textChannel, attempt = 1 }) {
     if (/error|fail|close|dave|timeout/i.test(msg)) console.log(`🐞 Voice debug ${guildId}: ${msg}`);
   });
 
-  // Stuck-connection recovery.
+  // Connect-failure recovery: covers both a connection that hangs (still not
+  // ready after 20s) and one that fails outright before ever connecting
+  // (e.g. "Cannot perform IP discovery - socket closed").
+  let everReady = false;
+  let handledFailure = false;
+  connection.once(VoiceConnectionStatus.Ready, () => { everReady = true; });
+
+  const retryOrGiveUp = (reason) => {
+    if (handledFailure || everReady) return;
+    handledFailure = true;
+    try { connection.destroy(); } catch {}
+    if (attempt < VOICE_MAX_ATTEMPTS) {
+      console.log(`⚠️ Voice ${guildId}: ${reason}, dropping it and rejoining`);
+      setTimeout(() => connectToVoice({ voiceChannel, guildId, textChannel, attempt: attempt + 1 }), VOICE_REJOIN_DELAY_MS);
+    } else {
+      console.log(`❌ Voice ${guildId}: ${reason} after ${VOICE_MAX_ATTEMPTS} attempts, giving up`);
+      try {
+        textChannel?.send(
+          "I couldn't connect to that voice channel. If I'm showing in it, right-click me → **Disconnect** and try `/joincall` again. " +
+          "If it keeps failing in just this channel, try another channel or set this channel's **Region Override** (Edit Channel → Overview)."
+        );
+      } catch {}
+    }
+  };
+
   setTimeout(() => {
     const status = connection.state.status;
     if (status === VoiceConnectionStatus.Ready || status === VoiceConnectionStatus.Destroyed) return;
-
-    try { connection.destroy(); } catch {}
-    if (attempt < VOICE_MAX_ATTEMPTS) {
-      console.log(`⚠️ Voice ${guildId}: stuck in "${status}" after ${VOICE_CONNECT_TIMEOUT_MS / 1000}s, dropping it and rejoining`);
-      setTimeout(() => connectToVoice({ voiceChannel, guildId, textChannel, attempt: attempt + 1 }), VOICE_REJOIN_DELAY_MS);
-    } else {
-      console.log(`❌ Voice ${guildId}: still stuck in "${status}" after ${VOICE_MAX_ATTEMPTS} attempts, giving up`);
-      try {
-        textChannel?.send("I couldn't connect to the voice channel. Right-click me in the channel → **Disconnect**, then run `/joincall` again.");
-      } catch {}
-    }
+    retryOrGiveUp(`stuck in "${status}" after ${VOICE_CONNECT_TIMEOUT_MS / 1000}s`);
   }, VOICE_CONNECT_TIMEOUT_MS);
 
   // Auto-reconnect on unexpected disconnect (once already connected).
   connection.on(VoiceConnectionStatus.Disconnected, async () => {
+    if (!everReady) {
+      retryOrGiveUp("connection failed before it was ready");
+      return;
+    }
     try {
       await Promise.race([
         entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
