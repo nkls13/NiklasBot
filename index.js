@@ -989,6 +989,80 @@ client.on('guildCreate', async (guild) => {
   }
 });
 
+const VOICE_CONNECT_TIMEOUT_MS = 20_000;
+const VOICE_REJOIN_DELAY_MS = 2_000;
+const VOICE_MAX_ATTEMPTS = 2;
+
+// Joins a voice channel and starts listening once connected. If the
+// connection is still stuck after 20s — typically because Discord is holding
+// a leftover connection from before a bot restart — it drops that attempt and
+// rejoins once on its own, instead of sitting stuck until someone manually
+// disconnects the bot.
+function connectToVoice({ voiceChannel, guildId, textChannel, attempt = 1 }) {
+  const connection = joinVoiceChannel({
+    channelId: voiceChannel.id,
+    guildId,
+    adapterCreator: voiceChannel.guild.voiceAdapterCreator,
+    selfDeaf: false,
+  });
+
+  console.log(`📞 Joining voice channel "${voiceChannel.name}" in guild ${guildId}` +
+    (attempt > 1 ? ` (attempt ${attempt} of ${VOICE_MAX_ATTEMPTS})` : ""));
+  connection.on("stateChange", (oldState, newState) => {
+    if (oldState.status !== newState.status) {
+      console.log(`🔌 Voice ${guildId}: ${oldState.status} -> ${newState.status}`);
+    }
+  });
+  connection.on("error", (err) => console.error(`❌ Voice connection error in ${guildId}:`, err.message));
+  connection.on("debug", (msg) => {
+    if (/error|fail|close|dave|timeout/i.test(msg)) console.log(`🐞 Voice debug ${guildId}: ${msg}`);
+  });
+
+  // Stuck-connection recovery.
+  setTimeout(() => {
+    const status = connection.state.status;
+    if (status === VoiceConnectionStatus.Ready || status === VoiceConnectionStatus.Destroyed) return;
+
+    try { connection.destroy(); } catch {}
+    if (attempt < VOICE_MAX_ATTEMPTS) {
+      console.log(`⚠️ Voice ${guildId}: stuck in "${status}" after ${VOICE_CONNECT_TIMEOUT_MS / 1000}s, dropping it and rejoining`);
+      setTimeout(() => connectToVoice({ voiceChannel, guildId, textChannel, attempt: attempt + 1 }), VOICE_REJOIN_DELAY_MS);
+    } else {
+      console.log(`❌ Voice ${guildId}: still stuck in "${status}" after ${VOICE_MAX_ATTEMPTS} attempts, giving up`);
+      try {
+        textChannel?.send("I couldn't connect to the voice channel. Right-click me in the channel → **Disconnect**, then run `/joincall` again.");
+      } catch {}
+    }
+  }, VOICE_CONNECT_TIMEOUT_MS);
+
+  // Auto-reconnect on unexpected disconnect (once already connected).
+  connection.on(VoiceConnectionStatus.Disconnected, async () => {
+    try {
+      await Promise.race([
+        entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
+        entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
+      ]);
+      await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
+      console.log(`🔄 Reconnected to voice in guild ${guildId}`);
+    } catch {
+      console.log(`❌ Could not reconnect in guild ${guildId}, cleaning up`);
+      teardownVoiceSession(guildId);
+      try { connection.destroy(); } catch {}
+      try {
+        textChannel?.send("Voice connection lost and could not reconnect. Use `/joincall` to start a new session.");
+      } catch {}
+    }
+  });
+
+  const startSession = () => startListening(connection, guildId);
+  if (connection.state.status === VoiceConnectionStatus.Ready) {
+    startSession();
+  } else {
+    connection.once(VoiceConnectionStatus.Ready, startSession);
+  }
+  return connection;
+}
+
 client.on('interactionCreate', async interaction => {
   if (!interaction.isChatInputCommand()) return;
 
@@ -1037,53 +1111,12 @@ client.on('interactionCreate', async interaction => {
         console.log('⚠️ Interaction expired before deferReply — joining anyway');
       }
 
-      const channel = interaction.channel;
-
-      const connection = joinVoiceChannel({
-        channelId: member.voice.channel.id,
-        guildId: guildId,
-        adapterCreator: member.guild.voiceAdapterCreator,
-        selfDeaf: false,
-      });
-
-      // Connection diagnostics — a join that never reaches Ready used to be
-      // completely silent in the logs.
-      console.log(`📞 Joining voice channel "${member.voice.channel.name}" in guild ${guildId}`);
-      connection.on("stateChange", (oldState, newState) => {
-        if (oldState.status !== newState.status) {
-          console.log(`🔌 Voice ${guildId}: ${oldState.status} -> ${newState.status}`);
-        }
-      });
-      connection.on("error", (err) => console.error(`❌ Voice connection error in ${guildId}:`, err.message));
-      connection.on("debug", (msg) => {
-        if (/error|fail|close|dave|timeout/i.test(msg)) console.log(`🐞 Voice debug ${guildId}: ${msg}`);
-      });
-      setTimeout(() => {
-        if (connection.state.status !== VoiceConnectionStatus.Ready &&
-            connection.state.status !== VoiceConnectionStatus.Destroyed) {
-          console.log(`⚠️ Voice ${guildId}: still not connected after 20s (state: ${connection.state.status})`);
-        }
-      }, 20_000);
-
       const { lullThresholdMs } = getGuildSettings(guildId);
 
-      // Auto-reconnect on unexpected disconnect
-      connection.on(VoiceConnectionStatus.Disconnected, async () => {
-        try {
-          await Promise.race([
-            entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
-            entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
-          ]);
-          await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
-          console.log(`🔄 Reconnected to voice in guild ${guildId}`);
-        } catch {
-          console.log(`❌ Could not reconnect in guild ${guildId}, cleaning up`);
-          teardownVoiceSession(guildId);
-          try { connection.destroy(); } catch {}
-          try {
-            channel.send("Voice connection lost and could not reconnect. Use `/joincall` to start a new session.");
-          } catch {}
-        }
+      connectToVoice({
+        voiceChannel: member.voice.channel,
+        guildId,
+        textChannel: interaction.channel,
       });
 
       if (interactionDeferred) {
@@ -1100,14 +1133,6 @@ client.on('interactionCreate', async interaction => {
         } catch (e) {
           console.log('⚠️ Could not send join confirmation');
         }
-      }
-
-      const startSession = () => startListening(connection, guildId);
-
-      if (connection.state.status === VoiceConnectionStatus.Ready) {
-        startSession();
-      } else {
-        connection.once(VoiceConnectionStatus.Ready, startSession);
       }
     }
 
