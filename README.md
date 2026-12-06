@@ -1,6 +1,6 @@
 # NiklasBot
 
-A Discord bot that joins voice calls and talks back — ambient voice AI plus text chat, powered by Groq (chat + transcription) and OpenAI (text-to-speech).
+A Discord bot that joins voice calls and talks back — ambient voice AI plus text chat, powered by OpenAI (replies, transcription and text-to-speech).
 
 ## Setup
 
@@ -8,7 +8,7 @@ A Discord bot that joins voice calls and talks back — ambient voice AI plus te
 2. Fill in your API keys in `.env`:
    - `DISCORD_TOKEN` - Your Discord bot token
    - `APPLICATION_ID` - Your Discord application ID
-   - `GROQ_API_KEY` - Your Groq API key (free tier)
+   - `GROQ_API_KEY` - no longer used (the bot moved fully to OpenAI)
    - `OPENAI_API_KEY` - Your OpenAI API key (TTS only)
    - `FORTNITE_API_KEY` - Your Fortnite API key (optional)
 

@@ -1,6 +1,6 @@
 # NiklasBot
 
-A Discord bot that joins voice calls and talks back — ambient voice AI plus text chat. Groq (chat + transcription, free tier) and OpenAI (`tts-1` for voice).
+A Discord bot that joins voice calls and talks back — ambient voice AI plus text chat. OpenAI for everything: `gpt-5.4-mini` replies, `gpt-4o-mini-transcribe` transcription, `gpt-4o-mini-tts` voice (the bot can change its own voice and play sounds from `sounds/`). (Groq was dropped 2026-12-04: free-tier rate limits broke busy calls.)
 
 **Any agent session in this repo:** read `development.md` (architecture/status) and `ROADMAP.md` (what's next, and what's off-limits unattended) before writing code. Scheduled/unattended runs follow `AUTOMATION.md` exactly. `DECISIONS.md` has the reasoning behind non-obvious choices already made.
 

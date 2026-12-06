@@ -2,7 +2,7 @@
 
 ## Current State
 
-A single-file Discord bot in `index.js` with ambient voice AI, text chat, and Fortnite integration. Runs on Node.js. Uses Groq (free tier) for chat and transcription, OpenAI for TTS.
+A single-file Discord bot in `index.js` with ambient voice AI, text chat, and Fortnite integration. Runs on Node.js. Uses OpenAI for chat (`gpt-5.4-mini`), transcription (`gpt-4o-mini-transcribe`) and TTS (`tts-1`). Groq was dropped 2026-12-04 (see DECISIONS.md).
 
 ---
 
@@ -133,7 +133,7 @@ Simple Express status page: active guilds, current prompts, memory counts. Add c
 ```
 DISCORD_TOKEN=          # Discord bot token (discord.com/developers/applications → Bot)
 APPLICATION_ID=         # Discord application ID (General Information)
-GROQ_API_KEY=           # Groq API key — free tier (console.groq.com)
+GROQ_API_KEY=           # no longer used — bot runs fully on OpenAI
 OPENAI_API_KEY=         # OpenAI key — TTS only (platform.openai.com)
 FORTNITE_API_KEY=       # Optional (fortnite-api.com)
 ```

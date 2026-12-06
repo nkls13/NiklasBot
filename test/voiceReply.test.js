@@ -44,3 +44,43 @@ test("pushTranscriptEntry does not trim while under the limit", () => {
   pushTranscriptEntry(transcript, { speaker: "A", text: "2" }, 5);
   assert.equal(transcript.length, 2);
 });
+
+test("newLinesSince returns only human lines after the given time", () => {
+  const { newLinesSince } = require("../lib/voiceReply");
+  const transcript = [
+    { speaker: "fish", text: "hey nikbot", ts: 1 },
+    { speaker: "Nikbot", text: "hey fish", ts: 2 },
+    { speaker: "kyky", text: "chipotle story", ts: 3 },
+    { speaker: "tori", text: "that is strange", ts: 4 },
+  ];
+  assert.deepEqual(newLinesSince(transcript, 2).map(l => l.speaker), ["kyky", "tori"]);
+  assert.deepEqual(newLinesSince(transcript, 4), []);
+  assert.equal(newLinesSince(transcript, 0).some(l => l.speaker === "Nikbot"), false);
+});
+
+test("trimToLastSentence drops a cut-off trailing fragment", () => {
+  const { trimToLastSentence } = require("../lib/voiceReply");
+  assert.equal(trimToLastSentence("Nah that's wild. And another thing about the"), "Nah that's wild.");
+  assert.equal(trimToLastSentence("One. Two! Three? Four and"), "One. Two! Three?");
+});
+
+test("trimToLastSentence keeps text that has no sentence end at all", () => {
+  const { trimToLastSentence } = require("../lib/voiceReply");
+  assert.equal(trimToLastSentence("bro you said that last week"), "bro you said that last week");
+});
+
+test("batchDecision waits while someone is still talking or being transcribed", () => {
+  const { batchDecision } = require("../lib/voiceReply");
+  assert.equal(batchDecision({ now: 5000, lastLineAt: 1000, firstPendingAt: 1000, busy: true, maxWaitMs: 99999 }), "wait");
+});
+
+test("batchDecision waits for a short quiet gap after the last line", () => {
+  const { batchDecision } = require("../lib/voiceReply");
+  assert.equal(batchDecision({ now: 1500, lastLineAt: 1000, firstPendingAt: 1000, busy: false }), "wait");
+  assert.equal(batchDecision({ now: 2300, lastLineAt: 1000, firstPendingAt: 1000, busy: false }), "send");
+});
+
+test("batchDecision sends anyway once the max wait is reached, even mid-chatter", () => {
+  const { batchDecision } = require("../lib/voiceReply");
+  assert.equal(batchDecision({ now: 7100, lastLineAt: 7000, firstPendingAt: 1000, busy: true }), "send");
+});

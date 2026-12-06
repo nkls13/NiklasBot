@@ -14,24 +14,48 @@ const fs = require("fs");
 const { exec } = require("child_process");
 const path = require("path");
 const prism = require("prism-media");
+
+// Opus decoder that drops a corrupt packet instead of erroring. A single bad
+// packet from Discord ("Decode error: Invalid packet") used to emit an
+// unhandled 'error' and crash the whole bot.
+class TolerantOpusDecoder extends prism.opus.Decoder {
+  _decode(buffer) {
+    try {
+      return super._decode(buffer);
+    } catch {
+      return Buffer.alloc(0);
+    }
+  }
+}
 const ffmpeg = require("fluent-ffmpeg");
 const ffmpegPath = require("ffmpeg-static");
 process.env.FFMPEG_PATH = ffmpegPath; // prism-media / @discordjs/voice use this env var to find ffmpeg
 
 const OpenAI = require("openai");
 const { resolveSettings } = require("./lib/settings");
-const { SILENT_TOKEN, isSilent, formatTranscript, pushTranscriptEntry } = require("./lib/voiceReply");
+const { SILENT_TOKEN, isSilent, formatTranscript, pushTranscriptEntry, newLinesSince, trimToLastSentence, batchDecision } = require("./lib/voiceReply");
+const { pcmStats, isTooShortForSpeech, isTooQuietForSpeech, isLikelyHallucination, isLikelyGarble } = require("./lib/transcriptFilter");
+const { DEFAULT_VOICE, parseVoiceDirective, applyVoiceDirective } = require("./lib/voiceStyle");
 
-// OpenAI is used only for TTS (tts-1)
+// OpenAI handles everything: replies (CHAT_MODEL), transcription and TTS.
+// Groq's free tier was dropped — its per-minute limits broke busy calls
+// (see DECISIONS.md, 2026-12-04).
 const openai = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
 });
 
-// Groq handles chat completions and transcription (free tier, OpenAI-compatible)
-const groq = new OpenAI({
-  apiKey: process.env.GROQ_API_KEY,
-  baseURL: "https://api.groq.com/openai/v1",
-});
+const CHAT_MODEL = "gpt-5.4-mini";
+// Fast, non-reasoning replies: voice needs low latency more than deep thought.
+const CHAT_OPTIONS = { model: CHAT_MODEL, reasoning_effort: "none" };
+// Hard ceiling on spoken replies (~2 short sentences, ~6s of speech). In a
+// live call, replies of 9–14s turned into lectures. Text chat is uncapped.
+// A little headroom for the optional [voice: … | style: …] tag.
+const VOICE_MAX_TOKENS = 80;
+
+// gpt-4o-mini-tts takes free-text speaking instructions, so Nikbot can change
+// its own voice and delivery mid-call (lib/voiceStyle.js).
+const TTS_MODEL = "gpt-4o-mini-tts";
+const BASE_SPEAKING_STYLE = "Speak casually and naturally, like a friend chatting in a Discord voice call. Relaxed, quick, not like an announcer.";
 
 ffmpeg.setFfmpegPath(ffmpegPath);
 
@@ -171,7 +195,6 @@ const TEXT_COOLDOWN_MS = 5000;
 const PER_USER_SILENCE_MS = 1300;   // pause length that ends one person's utterance
 const LULL_CHECK_INTERVAL_MS = 2000; // how often to check for dead air
 const AMBIENT_COOLDOWN_MS = 25000;  // minimum gap between two unprompted comments
-const MAX_SPEAK_WAIT_MS = 8000;     // give up waiting for quiet and speak anyway
 const TRANSCRIPT_MAX_LINES = 40;    // rolling transcript kept per session (human lines + Nikbot's own)
 
 function createVoiceSession(connection) {
@@ -182,7 +205,14 @@ function createVoiceSession(connection) {
     activeRecordings: new Set(), // userIds mid-utterance capture
     lastActivityAt: Date.now(),
     lastAmbientAt: 0,
+    lastConsideredTs: 0,       // newest human line the model has already seen
     processing: false,
+    pendingReply: false,       // a line arrived while busy — run again after
+    transcribing: 0,           // clips finished recording but not yet transcribed
+    lastLineAt: 0,             // when the newest human line landed
+    firstPendingAt: 0,         // when the oldest not-yet-answered line landed
+    batchTimer: null,          // waits for a burst of talk to settle
+    voiceSettings: { voice: DEFAULT_VOICE, style: "" }, // Nikbot can change these itself
     ttsPlayer: null,
     lullWatcher: null,
   };
@@ -191,6 +221,7 @@ function createVoiceSession(connection) {
 function teardownVoiceSession(guildId) {
   const session = voiceSessions.get(guildId);
   if (session?.lullWatcher) clearInterval(session.lullWatcher);
+  if (session?.batchTimer) clearTimeout(session.batchTimer);
   voiceSessions.delete(guildId);
 }
 
@@ -212,9 +243,8 @@ client.on("messageCreate", async (message) => {
 // Starts continuous listening for a guild's call: every user's speech is
 // captured as its own utterance (no fixed window), transcribed as soon as
 // they pause, and fed into one of two reply triggers — direct address
-// (immediate) or dead-air ambient commentary (patient). Both triggers route
-// through speakWhenClear() so Nikbot never starts talking over someone, and
-// an active reply is cut off immediately if anyone starts speaking (barge-in).
+// (immediate) or dead-air ambient commentary (patient). Nikbot is allowed to
+// talk over people and isn't cut off when they speak (DECISIONS.md, 2026-12-01).
 function startListening(connection, guildId) {
   try { CHANGING_PROMPT = fs.readFileSync("changingPrompt.txt", "utf-8").trim(); } catch {}
 
@@ -227,10 +257,8 @@ function startListening(connection, guildId) {
     session.speakingUsers.add(userId);
     session.lastActivityAt = Date.now();
 
-    // Barge-in: anyone talking cuts off whatever Nikbot is currently saying.
-    if (session.ttsPlayer) {
-      try { session.ttsPlayer.stop(); } catch {}
-    }
+    // No barge-in: Nikbot is allowed to interrupt and keeps talking even if
+    // someone else starts speaking (see DECISIONS.md, 2026-12-01).
 
     if (session.activeRecordings.has(userId)) return; // already capturing this person
     beginUserRecording(guildId, userId).catch(e => console.error("beginUserRecording error:", e));
@@ -253,16 +281,24 @@ async function beginUserRecording(guildId, userId) {
   session.activeRecordings.add(userId);
 
   let username = userId;
+  let displayName = userId;
   try {
     const user = await client.users.fetch(userId);
     username = user.username;
+    displayName = user.globalName || user.username;
+    const member = await client.guilds.cache.get(guildId)?.members.fetch(userId);
+    if (member?.displayName) displayName = member.displayName;
   } catch (e) {
     console.error(`Could not fetch username for ${userId}:`, e.message);
   }
+  // The transcript uses the server display name (what friends actually call
+  // each other); usernames only for file names and logs.
+  session.displayNames = session.displayNames || new Map();
+  session.displayNames.set(username, displayName);
 
   const pcmPath = `audio/${username}-${Date.now()}.pcm`;
   const fileStream = fs.createWriteStream(pcmPath);
-  const opusDecoder = new prism.opus.Decoder({ rate: 48000, channels: 2, frameSize: 960 });
+  const opusDecoder = new TolerantOpusDecoder({ rate: 48000, channels: 2, frameSize: 960 });
 
   const userStream = session.connection.receiver.subscribe(userId, {
     end: { behavior: EndBehaviorType.AfterSilence, duration: PER_USER_SILENCE_MS },
@@ -270,14 +306,50 @@ async function beginUserRecording(guildId, userId) {
 
   userStream.pipe(opusDecoder).pipe(fileStream);
 
+  // Any other stream error ends just this clip (keeping what was captured)
+  // instead of crashing the bot or leaving the user stuck as "recording".
+  const onStreamError = (where) => (err) => {
+    console.error(`⚠️ Audio ${where} error for ${username}: ${err.message}`);
+    userStream.unpipe(opusDecoder);
+    opusDecoder.unpipe(fileStream);
+    if (!fileStream.writableEnded) fileStream.end();
+  };
+  userStream.on("error", onStreamError("receive"));
+  opusDecoder.on("error", onStreamError("decode"));
+  fileStream.on("error", (err) => {
+    console.error(`⚠️ Audio file error for ${username}: ${err.message}`);
+    session.activeRecordings.delete(userId);
+  });
+
   fileStream.on("finish", () => {
     session.activeRecordings.delete(userId);
-    finalizeUtterance(guildId, username, pcmPath).catch(e => console.error("finalizeUtterance error:", e));
+    session.transcribing++;
+    finalizeUtterance(guildId, username, pcmPath)
+      .catch(e => console.error("finalizeUtterance error:", e))
+      .finally(() => { session.transcribing = Math.max(0, session.transcribing - 1); });
   });
 }
 
 async function finalizeUtterance(guildId, username, pcmPath) {
   const wavPath = pcmPath.replace(".pcm", ".wav");
+
+  // Skip clips too short or too quiet to be real speech (breaths, clicks,
+  // hiss) — Whisper invents phrases like "Thank you." for these, and every
+  // skipped clip is one less paid transcription call.
+  let durationMs = 0;
+  let rms = 0;
+  try {
+    const stats = pcmStats(fs.readFileSync(pcmPath));
+    durationMs = stats.durationMs;
+    rms = stats.rms;
+    console.log(`🎙️ Clip from ${username}: ${stats.durationMs}ms, loudness ${stats.rms}`);
+  } catch {}
+  if (isTooShortForSpeech(durationMs) || isTooQuietForSpeech(rms)) {
+    const why = isTooShortForSpeech(durationMs) ? "too short" : "too quiet";
+    console.log(`⏭️ Skipped ${username}: ${why} to be speech`);
+    safeDeleteFile(pcmPath, "non-speech PCM file");
+    return;
+  }
 
   const converted = await new Promise((resolve) => {
     exec(`"${ffmpegPath}" -y -f s16le -ar 48000 -ac 2 -i "${pcmPath}" -ar 16000 -ac 1 "${wavPath}"`, (err) => {
@@ -304,15 +376,56 @@ async function finalizeUtterance(guildId, username, pcmPath) {
 
   text = text.trim();
   if (!text) return;
+  if (isLikelyHallucination(text)) {
+    console.log(`⏭️ Ignored filler-only message from ${username}: "${text}"`);
+    return;
+  }
+  if (isLikelyGarble(text)) {
+    console.log(`⏭️ Ignored garbled mis-hearing from ${username}: "${text}"`);
+    return;
+  }
   console.log(`Transcribed ${username}: "${text}"`);
 
   const session = voiceSessions.get(guildId);
   if (!session) return; // session ended while we were transcribing
 
-  pushTranscriptEntry(session.transcript, { speaker: username, text, ts: Date.now() }, TRANSCRIPT_MAX_LINES);
-  session.lastActivityAt = Date.now();
+  const speaker = session.displayNames?.get(username) || username;
+  const now = Date.now();
+  pushTranscriptEntry(session.transcript, { speaker, text, ts: now }, TRANSCRIPT_MAX_LINES);
+  session.lastActivityAt = now;
+  session.lastLineAt = now;
+  if (!session.firstPendingAt) session.firstPendingAt = now;
 
-  await maybeRespondToAddress(guildId);
+  scheduleBatchedReply(guildId);
+}
+
+// Instead of replying to each line individually, wait until the burst of
+// talk settles (nobody mid-sentence, no clip still being transcribed, a short
+// quiet gap) and send everything said in it as ONE prompt for ONE reply.
+// Re-checks itself every 300ms, so it never needs another event to fire.
+function scheduleBatchedReply(guildId) {
+  const session = voiceSessions.get(guildId);
+  if (!session) return;
+  if (session.batchTimer) clearTimeout(session.batchTimer);
+
+  session.batchTimer = setTimeout(() => {
+    session.batchTimer = null;
+    if (voiceSessions.get(guildId) !== session) return;
+
+    const busy = session.activeRecordings.size > 0 || session.transcribing > 0;
+    const decision = batchDecision({
+      now: Date.now(),
+      lastLineAt: session.lastLineAt,
+      firstPendingAt: session.firstPendingAt,
+      busy,
+    });
+
+    if (decision === "wait") {
+      scheduleBatchedReply(guildId);
+      return;
+    }
+    maybeRespondToAddress(guildId).catch(e => console.error("maybeRespondToAddress error:", e));
+  }, 300);
 }
 
 // Records what Nikbot said back into the same rolling transcript everything
@@ -329,43 +442,136 @@ function recordOwnReply(session, text) {
 async function callVoiceModel(guildId, situationNote) {
   const session = voiceSessions.get(guildId);
   const guildChangingPrompt = guildChangingPrompts.get(guildId) || CHANGING_PROMPT;
+  const systemPrompt = guildChangingPrompt
+    ? `${SYSTEM_PROMPT}\n\nExtra style instructions for this server:\n${guildChangingPrompt}`
+    : SYSTEM_PROMPT;
+
+  const people = getCallMembers(session);
+  const peopleNote = people.length
+    ? `People in the call right now (${people.length}): ${people.join(", ")}`
+    : "";
+  const { voice, style } = session.voiceSettings;
+  const voiceNote = `Your current voice: ${voice}${style ? `, style: "${style}"` : " (normal style)"}`;
+  const sounds = listSoundEffects();
+  const soundsNote = sounds.size
+    ? `Sound effects you can play: ${[...sounds.keys()].join(", ")}`
+    : "Sound effects you can play: none right now";
 
   const messages = [
-    { role: "system", content: SYSTEM_PROMPT + guildChangingPrompt },
-    { role: "user", content: `${situationNote}\n\nRecent conversation:\n${formatTranscript(session.transcript)}` }
+    { role: "system", content: systemPrompt },
+    { role: "user", content: `${peopleNote}\n${voiceNote}\n${soundsNote}\n\nRecent conversation:\n${formatTranscript(session.transcript)}\n\n${situationNote}` }
   ];
 
-  const response = await groq.chat.completions.create({
-    model: "llama-3.3-70b-versatile",
+  const response = await openai.chat.completions.create({
+    ...CHAT_OPTIONS,
     messages,
-    temperature: 0.7
+    max_completion_tokens: VOICE_MAX_TOKENS,
   });
 
-  return response.choices[0].message.content.trim().replace(/^Nikbot:\s*/i, '');
+  const choice = response.choices[0];
+  let reply = (choice.message.content || "").trim().replace(/^Nikbot:\s*/i, '');
+
+  // Optional "[voice: … | style: …]" tag: change Nikbot's own voice, and
+  // strip the tag so it's never spoken.
+  const directive = parseVoiceDirective(reply);
+  if (directive.voice || directive.style !== undefined || directive.reset) {
+    session.voiceSettings = applyVoiceDirective(session.voiceSettings, directive);
+    const { voice: v, style: s } = session.voiceSettings;
+    console.log(`🎭 Voice changed: ${v}${s ? ` — "${s}"` : " (normal style)"}`);
+  }
+  reply = directive.text;
+
+  let sfxPath = null;
+  let sfxName = null;
+  if (directive.sfx) {
+    sfxPath = sounds.get(directive.sfx) || null;
+    if (sfxPath) sfxName = directive.sfx;
+    else console.log(`🔕 Asked for unknown sound effect "${directive.sfx}", skipping it`);
+  }
+
+  if (choice.finish_reason === "length") {
+    console.log("✂️ Voice reply hit the length cap, trimming to last full sentence");
+    reply = trimToLastSentence(reply);
+  }
+  // text is "" when the reply is only a sound effect; SILENT when there's
+  // nothing to say or play.
+  if (!reply && !sfxPath) reply = SILENT_TOKEN;
+  return { text: reply, sfxPath, sfxName };
 }
 
-// Fast path: fires after every finished utterance. Responds immediately if
-// directly addressed, otherwise stays silent (the lull watcher handles
-// unprompted commentary instead).
+// Shared by both reply triggers: plays the sound effect (if any) and speaks
+// the line, and records it in the transcript. Returns false if silent.
+async function deliverReply(guildId, session, result, label) {
+  const { text, sfxPath, sfxName } = result;
+  const silent = !sfxPath && isSilent(text);
+  if (silent) return false;
+
+  const spoken = isSilent(text) ? "" : text;
+  const sfxNote = sfxName ? `*plays ${sfxName} sound* ` : "";
+  console.log(`AI response (${label}): "${sfxNote}${spoken}"`);
+  recordOwnReply(session, `${sfxNote}${spoken}`.trim());
+  await speakWhenClear(guildId, spoken, sfxPath);
+  return true;
+}
+
+// Display names (and usernames) of the humans in Nikbot's voice channel.
+function getCallMembers(session) {
+  try {
+    const channel = client.channels.cache.get(session.connection.joinConfig.channelId);
+    if (!channel?.members) return [];
+    return [...channel.members.values()]
+      .filter(m => !m.user.bot)
+      .map(m => m.displayName);
+  } catch {
+    return [];
+  }
+}
+
+// Runs after the current reply finishes if anything was said meanwhile, so
+// lines spoken while Nikbot was thinking/talking are never just dropped.
+function finishProcessing(guildId, session) {
+  session.processing = false;
+  if (session.pendingReply && voiceSessions.get(guildId) === session) {
+    session.pendingReply = false;
+    scheduleBatchedReply(guildId);
+  }
+}
+
+// Runs once per settled burst of talk (see scheduleBatchedReply). Shows the
+// model exactly which lines are new since it last looked — possibly several
+// people at once — so it gives one reply covering all of them.
 async function maybeRespondToAddress(guildId) {
   const session = voiceSessions.get(guildId);
-  if (!session || session.processing) return;
+  if (!session) return;
+  if (session.processing) {
+    session.pendingReply = true;
+    return;
+  }
+
+  const newLines = newLinesSince(session.transcript, session.lastConsideredTs);
+  if (newLines.length === 0) return;
+  session.lastConsideredTs = newLines[newLines.length - 1].ts;
+  session.firstPendingAt = 0;
+  if (newLines.length > 1) console.log(`🧺 Batched ${newLines.length} lines into one prompt`);
 
   session.processing = true;
   try {
     const reply = await callVoiceModel(
       guildId,
-      `Someone just finished speaking. If they were directly addressing you, respond now. ` +
-      `If not, reply with exactly "${SILENT_TOKEN}" and nothing else.`
+      `NEW since you last spoke or decided to stay quiet (${newLines.length} line${newLines.length > 1 ? "s" : ""}, ` +
+      `possibly several people talking at once):\n${formatTranscript(newLines)}\n\n` +
+      `Give ONE reply that covers this whole moment — not one per line. Everything earlier has ` +
+      `already been handled, so don't answer it again. If anyone here is talking to you or asking ` +
+      `you something, answer them (several people in one reply if needed). Otherwise, jump in only ` +
+      `if a friend in the call naturally would; small reactions like "uh-oh", "damn" or "mhm" ` +
+      `usually don't need a reply. If there's nothing worth saying, reply with exactly ` +
+      `"${SILENT_TOKEN}" and nothing else.`
     );
-    if (isSilent(reply)) return;
-
-    console.log(`AI response (addressed): "${reply}"`);
-    recordOwnReply(session, reply);
-    await speakWhenClear(guildId, reply);
-    session.lastAmbientAt = Date.now();
+    if (await deliverReply(guildId, session, reply, "addressed")) {
+      session.lastAmbientAt = Date.now();
+    }
   } finally {
-    session.processing = false;
+    finishProcessing(guildId, session);
   }
 }
 
@@ -391,27 +597,29 @@ async function checkForLull(guildId) {
       `nothing worth adding, reply with exactly "${SILENT_TOKEN}" and nothing else.`
     );
     session.lastAmbientAt = Date.now();
-    if (isSilent(reply)) return;
-
-    console.log(`AI response (ambient): "${reply}"`);
-    recordOwnReply(session, reply);
-    await speakWhenClear(guildId, reply);
+    await deliverReply(guildId, session, reply, "ambient");
   } finally {
-    session.processing = false;
+    finishProcessing(guildId, session);
   }
 }
 
-// Holds a reply until the whole channel is quiet (or MAX_SPEAK_WAIT_MS
-// elapses) so Nikbot never starts talking over someone mid-sentence.
-async function speakWhenClear(guildId, text) {
+// Speaks a reply right away. (Previously held it until the channel was quiet.)
+async function speakWhenClear(guildId, text, sfxPath = null) {
   const session = voiceSessions.get(guildId);
   if (!session) return;
 
-  const start = Date.now();
-  while (session.speakingUsers.size > 0 && Date.now() - start < MAX_SPEAK_WAIT_MS) {
-    await new Promise(r => setTimeout(r, 250));
+  // Speaks immediately, even over someone mid-sentence — Nikbot is allowed
+  // to interrupt (see DECISIONS.md, 2026-12-01). A sound effect, if any,
+  // plays first, then the line.
+  if (sfxPath) {
+    try {
+      console.log(`🔔 Playing sound effect: ${path.basename(sfxPath)}`);
+      await playAudioFile(session.connection, sfxPath, session);
+    } catch (e) {
+      console.error("❌ Sound effect error:", e.message);
+    }
   }
-
+  if (!text) return;
   try {
     await speak(session.connection, text, session);
   } catch (e) {
@@ -419,11 +627,32 @@ async function speakWhenClear(guildId, text) {
   }
 }
 
+// Sound-effect library: every audio file in sounds/ is an effect, named after
+// its file (sounds/sad_trombone.mp3 → "sad_trombone"). Read fresh each time,
+// so dropping in a new file works without a restart.
+const SOUNDS_DIR = path.join(__dirname, "sounds");
+const SOUND_EXTENSIONS = new Set([".mp3", ".wav", ".ogg", ".m4a", ".webm"]);
+
+function listSoundEffects() {
+  try {
+    return new Map(
+      fs.readdirSync(SOUNDS_DIR)
+        .filter(f => SOUND_EXTENSIONS.has(path.extname(f).toLowerCase()))
+        .map(f => [path.basename(f, path.extname(f)).toLowerCase().replace(/\s+/g, "_"), path.join(SOUNDS_DIR, f)])
+    );
+  } catch {
+    return new Map();
+  }
+}
+
+// OpenAI (paid) rather than Groq's free tier: Groq caps transcription at 20
+// requests/minute, which a busy call blows through in seconds and drops most
+// of what's said (see DECISIONS.md, 2026-12-04).
 async function transcribeAudio(audioPath) {
   const fileStream = fs.createReadStream(audioPath);
-  const transcription = await groq.audio.transcriptions.create({
+  const transcription = await openai.audio.transcriptions.create({
     file: fileStream,
-    model: "whisper-large-v3-turbo",
+    model: "gpt-4o-mini-transcribe",
   });
   return transcription.text;
 }
@@ -435,33 +664,48 @@ async function speak(connection, text, session = null) {
   const ttsPath = `audio/tts-${Date.now()}.mp3`;
   console.log(`Speaking: ${text}`);
 
+  const { voice, style } = session?.voiceSettings || { voice: DEFAULT_VOICE, style: "" };
   const mp3Response = await openai.audio.speech.create({
-    model: "tts-1",
-    voice: "alloy",
+    model: TTS_MODEL,
+    voice,
     input: text,
+    instructions: style ? `${style}. Keep it understandable and natural.` : BASE_SPEAKING_STYLE,
   });
 
   const buffer = Buffer.from(await mp3Response.arrayBuffer());
   fs.writeFileSync(ttsPath, buffer);
 
+  try {
+    await playAudioFile(connection, ttsPath, session);
+  } finally {
+    safeDeleteFile(ttsPath, "TTS audio file");
+  }
+}
+
+// Plays one audio file into the call and resolves when it finishes. Used for
+// both spoken replies and sound effects.
+function playAudioFile(connection, filePath, session = null) {
   return new Promise((resolve, reject) => {
-    const ttsPlayer = createAudioPlayer();
-    const ttsResource = createAudioResource(ttsPath);
-    connection.subscribe(ttsPlayer);
-    if (session) session.ttsPlayer = ttsPlayer;
-    ttsPlayer.play(ttsResource);
+    const player = createAudioPlayer();
+    const resource = createAudioResource(filePath);
+    connection.subscribe(player);
+    if (session) session.ttsPlayer = player;
+    player.play(resource);
 
-    const clearSession = () => { if (session && session.ttsPlayer === ttsPlayer) session.ttsPlayer = null; };
+    const clearSession = () => { if (session && session.ttsPlayer === player) session.ttsPlayer = null; };
 
-    ttsPlayer.on(AudioPlayerStatus.Idle, () => {
+    const playStart = Date.now();
+    player.on(AudioPlayerStatus.Playing, () => console.log("🔊 Playback started"));
+
+    player.on(AudioPlayerStatus.Idle, () => {
+      console.log(`🔇 Playback ended after ${Date.now() - playStart}ms`);
       clearSession();
-      safeDeleteFile(ttsPath, "TTS audio file");
       resolve();
     });
 
-    ttsPlayer.on("error", (err) => {
+    player.on("error", (err) => {
       clearSession();
-      console.error("TTS Playback Error:", err);
+      console.error("Playback Error:", err);
       reject(err);
     });
   });
@@ -477,11 +721,7 @@ async function askOpenAIText(promptText, guildId) {
       { role: "user", content: promptText }
     ];
 
-    const response = await groq.chat.completions.create({
-      model: "llama-3.3-70b-versatile",
-      messages,
-      temperature: 0.7
-    });
+    const response = await openai.chat.completions.create({ ...CHAT_OPTIONS, messages });
 
     let botResponse = response.choices[0].message.content.trim().replace(/^Nikbot:\s*/i, '');
 
@@ -492,8 +732,8 @@ async function askOpenAIText(promptText, guildId) {
 
     return botResponse;
   } catch (error) {
-    console.error("Groq text error:", error.response?.data || error.message);
-    return "Failed to contact Groq.";
+    console.error("OpenAI text error:", error.response?.data || error.message);
+    return "Failed to contact OpenAI.";
   }
 }
 
@@ -806,6 +1046,25 @@ client.on('interactionCreate', async interaction => {
         selfDeaf: false,
       });
 
+      // Connection diagnostics — a join that never reaches Ready used to be
+      // completely silent in the logs.
+      console.log(`📞 Joining voice channel "${member.voice.channel.name}" in guild ${guildId}`);
+      connection.on("stateChange", (oldState, newState) => {
+        if (oldState.status !== newState.status) {
+          console.log(`🔌 Voice ${guildId}: ${oldState.status} -> ${newState.status}`);
+        }
+      });
+      connection.on("error", (err) => console.error(`❌ Voice connection error in ${guildId}:`, err.message));
+      connection.on("debug", (msg) => {
+        if (/error|fail|close|dave|timeout/i.test(msg)) console.log(`🐞 Voice debug ${guildId}: ${msg}`);
+      });
+      setTimeout(() => {
+        if (connection.state.status !== VoiceConnectionStatus.Ready &&
+            connection.state.status !== VoiceConnectionStatus.Destroyed) {
+          console.log(`⚠️ Voice ${guildId}: still not connected after 20s (state: ${connection.state.status})`);
+        }
+      }, 20_000);
+
       const { lullThresholdMs } = getGuildSettings(guildId);
 
       // Auto-reconnect on unexpected disconnect
@@ -924,7 +1183,7 @@ client.on('interactionCreate', async interaction => {
     }
 
     else if (commandName === 'currentprompt') {
-      const currentPrompt = guildChangingPrompts.get(guildId) || CHANGING_PROMPT;
+      const currentPrompt = guildChangingPrompts.get(guildId) || CHANGING_PROMPT || "(none: Nikbot's default personality)";
       const promptMessage = `**Current Voice Personality**\n` +
         `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
         `\`\`\`\n${currentPrompt}\n\`\`\`\n` +
