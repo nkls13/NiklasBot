@@ -35,7 +35,7 @@ const OpenAI = require("openai");
 const { resolveSettings } = require("./lib/settings");
 const { SILENT_TOKEN, isSilent, formatTranscript, pushTranscriptEntry, newLinesSince, trimToLastSentence, batchDecision } = require("./lib/voiceReply");
 const { pcmStats, isTooShortForSpeech, isTooQuietForSpeech, isLikelyHallucination, isLikelyGarble } = require("./lib/transcriptFilter");
-const { DEFAULT_VOICE, parseVoiceDirective, applyVoiceDirective } = require("./lib/voiceStyle");
+const { DEFAULT_VOICE, parseReplySegments, applyVoiceDirective } = require("./lib/voiceStyle");
 
 // OpenAI handles everything: replies (CHAT_MODEL), transcription and TTS.
 // Groq's free tier was dropped — its per-minute limits broke busy calls
@@ -471,47 +471,56 @@ async function callVoiceModel(guildId, situationNote) {
   const choice = response.choices[0];
   let reply = (choice.message.content || "").trim().replace(/^Nikbot:\s*/i, '');
 
-  // Optional "[voice: … | style: …]" tag: change Nikbot's own voice, and
-  // strip the tag so it's never spoken.
-  const directive = parseVoiceDirective(reply);
-  if (directive.voice || directive.style !== undefined || directive.reset) {
-    session.voiceSettings = applyVoiceDirective(session.voiceSettings, directive);
-    const { voice: v, style: s } = session.voiceSettings;
-    console.log(`🎭 Voice changed: ${v}${s ? ` — "${s}"` : " (normal style)"}`);
-  }
-  reply = directive.text;
-
-  let sfxPath = null;
-  let sfxName = null;
-  if (directive.sfx) {
-    sfxPath = sounds.get(directive.sfx) || null;
-    if (sfxPath) sfxName = directive.sfx;
-    else console.log(`🔕 Asked for unknown sound effect "${directive.sfx}", skipping it`);
-  }
-
   if (choice.finish_reason === "length") {
     console.log("✂️ Voice reply hit the length cap, trimming to last full sentence");
     reply = trimToLastSentence(reply);
   }
-  // text is "" when the reply is only a sound effect; SILENT when there's
-  // nothing to say or play.
-  if (!reply && !sfxPath) reply = SILENT_TOKEN;
-  return { text: reply, sfxPath, sfxName };
+
+  // Tags can appear anywhere ("bet. [sfx: airhorn] [voice: onyx] boom."), so
+  // the reply becomes an ordered list of steps: speak / play sound / change
+  // voice. Tags are never spoken. Unknown sound names are dropped here.
+  const segments = parseReplySegments(reply).filter(seg => {
+    if (seg.type !== "sfx") return true;
+    seg.path = sounds.get(seg.name);
+    if (!seg.path) console.log(`🔕 Asked for unknown sound effect "${seg.name}", skipping it`);
+    return Boolean(seg.path);
+  });
+  return { segments };
 }
 
-// Shared by both reply triggers: plays the sound effect (if any) and speaks
-// the line, and records it in the transcript. Returns false if silent.
+// Shared by both reply triggers: runs the reply's steps in order (speak,
+// play a sound, change voice) and records it in the transcript. Returns
+// false if there was nothing to say or play.
 async function deliverReply(guildId, session, result, label) {
-  const { text, sfxPath, sfxName } = result;
-  const silent = !sfxPath && isSilent(text);
-  if (silent) return false;
+  const segments = result.segments.filter(seg => !(seg.type === "text" && isSilent(seg.text)));
+  if (!segments.some(seg => seg.type === "text" || seg.type === "sfx")) {
+    // Nothing audible — but still honor a bare voice change.
+    for (const seg of segments) applyVoiceSegment(session, seg);
+    return false;
+  }
 
-  const spoken = isSilent(text) ? "" : text;
-  const sfxNote = sfxName ? `*plays ${sfxName} sound* ` : "";
-  console.log(`AI response (${label}): "${sfxNote}${spoken}"`);
-  recordOwnReply(session, `${sfxNote}${spoken}`.trim());
-  await speakWhenClear(guildId, spoken, sfxPath);
+  const summary = segments.map(seg =>
+    seg.type === "text" ? seg.text
+      : seg.type === "sfx" ? `*plays ${seg.name} sound*`
+      : `*switches voice*`
+  ).join(" ");
+  console.log(`AI response (${label}): "${summary}"`);
+  recordOwnReply(session, summary);
+
+  for (const seg of segments) {
+    if (voiceSessions.get(guildId) !== session) break; // left the call mid-reply
+    if (seg.type === "voice") applyVoiceSegment(session, seg);
+    else if (seg.type === "sfx") await speakWhenClear(guildId, "", seg.path);
+    else await speakWhenClear(guildId, seg.text);
+  }
   return true;
+}
+
+function applyVoiceSegment(session, seg) {
+  if (seg.type !== "voice") return;
+  session.voiceSettings = applyVoiceDirective(session.voiceSettings, seg.directive);
+  const { voice, style } = session.voiceSettings;
+  console.log(`🎭 Voice changed: ${voice}${style ? ` — "${style}"` : " (normal style)"}`);
 }
 
 // Display names (and usernames) of the humans in Nikbot's voice channel.

@@ -53,3 +53,28 @@ test("a reply can be just a sound effect", () => {
   assert.equal(d.sfx, "rimshot");
   assert.equal(d.text, "");
 });
+
+test("tags in the middle of a reply become ordered steps and are never spoken", () => {
+  const { parseReplySegments } = require("../lib/voiceStyle");
+  const segs = parseReplySegments(
+    "bet, here's one. [sfx: airhorn] [voice: onyx | style: dramatic] boom. [sfx: rimshot] okay that one was criminal. [sfx: sad_trombone]"
+  );
+  assert.deepEqual(segs.map(s => s.type), ["text", "sfx", "voice", "text", "sfx", "text", "sfx"]);
+  assert.equal(segs[0].text, "bet, here's one.");
+  assert.equal(segs[1].name, "airhorn");
+  assert.equal(segs[2].directive.voice, "onyx");
+  assert.equal(segs[2].directive.style, "dramatic");
+  assert.equal(segs[3].text, "boom.");
+  assert.equal(segs[6].name, "sad_trombone");
+  assert.ok(segs.filter(s => s.type === "text").every(s => !s.text.includes("[")));
+});
+
+test("a plain reply is one text segment", () => {
+  const { parseReplySegments } = require("../lib/voiceStyle");
+  assert.deepEqual(parseReplySegments("Yo what's good"), [{ type: "text", text: "Yo what's good" }]);
+});
+
+test("a tag cut off by the length cap is dropped, not spoken", () => {
+  const { parseReplySegments } = require("../lib/voiceStyle");
+  assert.deepEqual(parseReplySegments("Nice one. [sfx: air"), [{ type: "text", text: "Nice one." }]);
+});
