@@ -24,6 +24,7 @@ const { SILENT_TOKEN, isSilent, formatTranscript, pushTranscriptEntry } = requir
 const { createTextMemoryStore } = require("./lib/textMemoryStore");
 const { createLogger } = require("./lib/logger");
 const { formatShopMessage, formatFallbackMessage, formatUnavailableMessage } = require("./lib/fortniteShop");
+const { loadJsonMap, saveJsonMap } = require("./lib/jsonStore");
 
 const logger = createLogger();
 // maybeRespondToAddress/checkForLull/speakWhenClear keep their raw console.*
@@ -87,12 +88,12 @@ const guildChangingPrompts = new Map();
 
 function loadGuildPrompts() {
   try {
-    if (fs.existsSync("guildPrompts.json")) {
-      const saved = JSON.parse(fs.readFileSync("guildPrompts.json", "utf-8"));
-      for (const [guildId, prompt] of Object.entries(saved)) {
+    const loaded = loadJsonMap("guildPrompts.json");
+    if (loaded) {
+      for (const [guildId, prompt] of loaded) {
         guildChangingPrompts.set(guildId, prompt);
       }
-      logger.info(`📝 Loaded ${Object.keys(saved).length} guild-specific prompts`);
+      logger.info(`📝 Loaded ${loaded.size} guild-specific prompts`);
     }
   } catch (error) {
     logger.error("❌ Failed to load guild prompts:", error.message);
@@ -101,7 +102,7 @@ function loadGuildPrompts() {
 
 function saveGuildPrompts() {
   try {
-    fs.writeFileSync("guildPrompts.json", JSON.stringify(Object.fromEntries(guildChangingPrompts), null, 2));
+    saveJsonMap("guildPrompts.json", guildChangingPrompts);
   } catch (error) {
     logger.error("❌ Failed to save guild prompts:", error.message);
   }
@@ -125,12 +126,12 @@ function setGuildSetting(guildId, key, value) {
 
 function loadGuildSettings() {
   try {
-    if (fs.existsSync("guildSettings.json")) {
-      const saved = JSON.parse(fs.readFileSync("guildSettings.json", "utf-8"));
-      for (const [guildId, s] of Object.entries(saved)) {
+    const loaded = loadJsonMap("guildSettings.json");
+    if (loaded) {
+      for (const [guildId, s] of loaded) {
         guildSettings.set(guildId, s); // getGuildSettings() fills in defaults on read
       }
-      logger.info(`⚙️ Loaded settings for ${Object.keys(saved).length} guilds`);
+      logger.info(`⚙️ Loaded settings for ${loaded.size} guilds`);
     }
   } catch (error) {
     logger.error("❌ Failed to load guild settings:", error.message);
@@ -139,7 +140,7 @@ function loadGuildSettings() {
 
 function saveGuildSettings() {
   try {
-    fs.writeFileSync("guildSettings.json", JSON.stringify(Object.fromEntries(guildSettings), null, 2));
+    saveJsonMap("guildSettings.json", guildSettings);
   } catch (error) {
     logger.error("❌ Failed to save guild settings:", error.message);
   }
