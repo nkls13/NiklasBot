@@ -25,6 +25,7 @@ const { createTextMemoryStore } = require("./lib/textMemoryStore");
 const { createLogger } = require("./lib/logger");
 const { formatShopMessage, formatFallbackMessage, formatUnavailableMessage } = require("./lib/fortniteShop");
 const { loadJsonMap, saveJsonMap } = require("./lib/jsonStore");
+const { SLASH_COMMANDS } = require("./lib/slashCommands");
 
 const logger = createLogger();
 // maybeRespondToAddress/checkForLull/speakWhenClear keep their raw console.*
@@ -543,72 +544,8 @@ async function getFortniteShop() {
   }
 }
 
-// Slash command definitions — single source of truth used by both registerSlashCommands and guildCreate
-const SLASH_COMMANDS = [
-  {
-    name: 'message-nikbot',
-    description: 'Chat with Nikbot (text responses)',
-    options: [
-      {
-        name: 'message',
-        description: 'Your message to Nikbot',
-        type: 3,
-        required: true
-      }
-    ]
-  },
-  {
-    name: 'joincall',
-    description: 'Join voice channel and start listening for conversations'
-  },
-  {
-    name: 'leavecall',
-    description: 'Leave the voice channel and stop the session'
-  },
-  {
-    name: 'fortnite',
-    description: 'Get latest Fortnite cosmetics and shop items'
-  },
-  {
-    name: 'help',
-    description: 'Show all available commands and their usage'
-  },
-  {
-    name: 'settings',
-    description: 'Show current bot settings and memory status'
-  },
-  {
-    name: 'setpatience',
-    description: 'Seconds of dead air before Nikbot might chime in unprompted (per-server)',
-    options: [
-      {
-        name: 'seconds',
-        description: 'Seconds of silence before considering an unprompted comment',
-        type: 4,
-        required: true,
-        min_value: 3,
-        max_value: 60
-      }
-    ]
-  },
-  {
-    name: 'setprompt',
-    description: 'Update the voice changing prompt for this server',
-    options: [
-      {
-        name: 'prompt',
-        description: 'New voice changing prompt text',
-        type: 3,
-        required: true
-      }
-    ]
-  },
-  {
-    name: 'currentprompt',
-    description: 'Show the current voice changing prompt for this server'
-  }
-];
-
+// SLASH_COMMANDS (shared by registerSlashCommands and guildCreate) now lives
+// in lib/slashCommands.js — pure data, unit tested there.
 const registeredGuilds = new Set();
 
 async function registerSlashCommands() {
