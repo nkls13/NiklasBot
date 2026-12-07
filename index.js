@@ -26,6 +26,7 @@ const { createLogger } = require("./lib/logger");
 const { formatShopMessage, formatFallbackMessage, formatUnavailableMessage } = require("./lib/fortniteShop");
 const { loadJsonMap, saveJsonMap } = require("./lib/jsonStore");
 const { SLASH_COMMANDS } = require("./lib/slashCommands");
+const { formatHelpMessage, formatSettingsMessage, formatCurrentPromptMessage } = require("./lib/commandMessages");
 
 const logger = createLogger();
 // maybeRespondToAddress/checkForLull/speakWhenClear keep their raw console.*
@@ -698,26 +699,7 @@ client.on('interactionCreate', async interaction => {
     }
 
     else if (commandName === 'help') {
-      const helpMessage = `**Nikbot Commands**\n` +
-        `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-        `**Voice:**\n` +
-        `• \`/joincall\` - Join voice channel and start listening\n` +
-        `• \`/leavecall\` - Leave voice channel and clear session\n` +
-        `• \`stop\` - Also stops voice session and clears memory\n\n` +
-        `**Text:**\n` +
-        `• \`/message-nikbot message:<text>\` - Chat with Nikbot\n\n` +
-        `**Game:**\n` +
-        `• \`/fortnite\` - Get latest Fortnite cosmetics\n\n` +
-        `**Settings (per-server):**\n` +
-        `• \`/setpatience seconds:<3-60>\` - Dead air before an unprompted comment\n` +
-        `• \`/setprompt prompt:<text>\` - Update voice personality\n` +
-        `• \`/currentprompt\` - Show current voice personality\n` +
-        `• \`/settings\` - View current settings\n\n` +
-        `**Memory:**\n` +
-        `• Voice: Clears when bot leaves call\n` +
-        `• Text: Remembers last 20 exchanges\n` +
-        `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`;
-      await interaction.reply(helpMessage);
+      await interaction.reply(formatHelpMessage());
     }
 
     else if (commandName === 'settings') {
@@ -725,17 +707,12 @@ client.on('interactionCreate', async interaction => {
       const textMemCount = textMemoryStore.countMemory(guildId);
       const { lullThresholdMs } = getGuildSettings(guildId);
 
-      const settingsMessage = `**Nikbot Settings**\n` +
-        `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-        `**Voice (this server):**\n` +
-        `• Patience before unprompted comment: ${lullThresholdMs / 1000}s\n` +
-        `• Always responds immediately when addressed by name\n\n` +
-        `**Memory:**\n` +
-        `• Voice: ${voiceSession ? voiceSession.transcript.length : 0} lines (clears on exit)\n` +
-        `• Text: ${textMemCount} messages, persisted (last 20 exchanges)\n\n` +
-        `**Voice Session:** ${voiceSession ? 'Active' : 'Inactive'}\n` +
-        `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`;
-      await interaction.reply(settingsMessage);
+      await interaction.reply(formatSettingsMessage({
+        lullThresholdMs,
+        voiceLineCount: voiceSession ? voiceSession.transcript.length : 0,
+        voiceSessionActive: !!voiceSession,
+        textMemCount,
+      }));
     }
 
     else if (commandName === 'setpatience') {
@@ -753,12 +730,7 @@ client.on('interactionCreate', async interaction => {
 
     else if (commandName === 'currentprompt') {
       const currentPrompt = guildChangingPrompts.get(guildId) || CHANGING_PROMPT;
-      const promptMessage = `**Current Voice Personality**\n` +
-        `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-        `\`\`\`\n${currentPrompt}\n\`\`\`\n` +
-        `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-        `*Use \`/setprompt\` to change it*`;
-      await interaction.reply(promptMessage);
+      await interaction.reply(formatCurrentPromptMessage(currentPrompt));
     }
 
   } catch (error) {
