@@ -27,6 +27,7 @@ const { formatShopMessage, formatFallbackMessage, formatUnavailableMessage } = r
 const { loadJsonMap, saveJsonMap } = require("./lib/jsonStore");
 const { SLASH_COMMANDS } = require("./lib/slashCommands");
 const { formatHelpMessage, formatSettingsMessage, formatCurrentPromptMessage } = require("./lib/commandMessages");
+const { selectExpiredFiles } = require("./lib/audioCleanup");
 
 const logger = createLogger();
 // maybeRespondToAddress/checkForLull/speakWhenClear keep their raw console.*
@@ -151,20 +152,22 @@ function saveGuildSettings() {
 loadGuildPrompts();
 loadGuildSettings();
 
-// Periodic cleanup of orphaned audio files (Oracle VM safety)
+// Periodic cleanup of orphaned audio files (Oracle VM safety). The actual
+// "is this one old enough to delete" decision is pure and lives in
+// lib/audioCleanup.js so it's unit testable without touching fs.
 setInterval(() => {
   try {
     if (fs.existsSync('audio')) {
       const files = fs.readdirSync('audio');
       const now = Date.now();
       const maxAge = 5 * 60 * 1000;
-      files.forEach(file => {
-        const filePath = path.join('audio', file);
-        const stats = fs.statSync(filePath);
-        if (now - stats.mtime.getTime() > maxAge) {
-          safeDeleteFile(filePath, "orphaned audio file");
-        }
-      });
+      const entries = files.map(file => ({
+        name: file,
+        mtimeMs: fs.statSync(path.join('audio', file)).mtime.getTime(),
+      }));
+      for (const name of selectExpiredFiles(entries, maxAge, now)) {
+        safeDeleteFile(path.join('audio', name), "orphaned audio file");
+      }
     }
   } catch (error) {
     logger.error("❌ Cleanup error:", error);
