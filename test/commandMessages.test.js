@@ -4,6 +4,7 @@ const {
   formatHelpMessage,
   formatSettingsMessage,
   formatCurrentPromptMessage,
+  formatJoinMessage,
 } = require("../lib/commandMessages");
 
 test("formatHelpMessage lists every command", () => {
@@ -40,4 +41,15 @@ test("formatCurrentPromptMessage embeds the given prompt text", () => {
   const message = formatCurrentPromptMessage("Be extra sarcastic today.");
   assert.ok(message.includes("Be extra sarcastic today."));
   assert.ok(message.includes("/setprompt"));
+});
+
+test("formatJoinMessage converts lullThresholdMs to seconds", () => {
+  const message = formatJoinMessage(9000);
+  assert.ok(message.includes("~9s of dead air"));
+  assert.ok(message.includes("/leavecall"));
+});
+
+test("formatJoinMessage handles a non-round seconds value", () => {
+  const message = formatJoinMessage(12500);
+  assert.ok(message.includes("~12.5s of dead air"));
 });

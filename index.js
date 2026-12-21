@@ -26,7 +26,7 @@ const { createLogger } = require("./lib/logger");
 const { formatShopMessage, formatFallbackMessage, formatUnavailableMessage } = require("./lib/fortniteShop");
 const { loadJsonMap, saveJsonMap } = require("./lib/jsonStore");
 const { SLASH_COMMANDS } = require("./lib/slashCommands");
-const { formatHelpMessage, formatSettingsMessage, formatCurrentPromptMessage } = require("./lib/commandMessages");
+const { formatHelpMessage, formatSettingsMessage, formatCurrentPromptMessage, formatJoinMessage } = require("./lib/commandMessages");
 const { selectExpiredFiles } = require("./lib/audioCleanup");
 const { safeDeleteFile } = require("./lib/fileCleanup");
 
@@ -642,15 +642,7 @@ client.on('interactionCreate', async interaction => {
 
       if (interactionDeferred) {
         try {
-          await interaction.editReply({
-            content: `**Nikbot joined the voice call!**\n` +
-                     `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-                     `**Listening continuously — jump in anytime**\n` +
-                     `Replies right away when addressed by name; otherwise only chimes in after ~${lullThresholdMs / 1000}s of dead air\n` +
-                     `**Session memory enabled**\n` +
-                     `Type \`stop\` or \`/leavecall\` to end the session\n` +
-                     `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`
-          });
+          await interaction.editReply({ content: formatJoinMessage(lullThresholdMs) });
         } catch (e) {
           logger.info('⚠️ Could not send join confirmation');
         }
