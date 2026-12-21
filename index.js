@@ -28,6 +28,7 @@ const { loadJsonMap, saveJsonMap } = require("./lib/jsonStore");
 const { SLASH_COMMANDS } = require("./lib/slashCommands");
 const { formatHelpMessage, formatSettingsMessage, formatCurrentPromptMessage } = require("./lib/commandMessages");
 const { selectExpiredFiles } = require("./lib/audioCleanup");
+const { safeDeleteFile } = require("./lib/fileCleanup");
 
 const logger = createLogger();
 // maybeRespondToAddress/checkForLull/speakWhenClear keep their raw console.*
@@ -51,26 +52,6 @@ ffmpeg.setFfmpegPath(ffmpegPath);
 if (!fs.existsSync('audio')) {
   fs.mkdirSync('audio', { recursive: true });
   logger.info('📁 Created audio directory');
-}
-
-function safeFileOperation(operation, errorMessage) {
-  try {
-    return operation();
-  } catch (error) {
-    logger.error(errorMessage, error);
-    return null;
-  }
-}
-
-function safeDeleteFile(filePath, description) {
-  try {
-    if (fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
-      logger.info(`🗑️ Cleaned up ${description}: ${filePath}`);
-    }
-  } catch (error) {
-    logger.error(`❌ Failed to delete ${description}:`, error);
-  }
 }
 
 const client = new Client({
@@ -166,7 +147,7 @@ setInterval(() => {
         mtimeMs: fs.statSync(path.join('audio', file)).mtime.getTime(),
       }));
       for (const name of selectExpiredFiles(entries, maxAge, now)) {
-        safeDeleteFile(path.join('audio', name), "orphaned audio file");
+        safeDeleteFile(path.join('audio', name), "orphaned audio file", logger);
       }
     }
   } catch (error) {
@@ -303,8 +284,8 @@ async function finalizeUtterance(guildId, username, pcmPath) {
 
   if (!converted) {
     logger.error(`FFmpeg failed for ${username}`);
-    safeDeleteFile(wavPath, "failed WAV file");
-    safeDeleteFile(pcmPath, "failed PCM file");
+    safeDeleteFile(wavPath, "failed WAV file", logger);
+    safeDeleteFile(pcmPath, "failed PCM file", logger);
     return;
   }
 
@@ -314,8 +295,8 @@ async function finalizeUtterance(guildId, username, pcmPath) {
   } catch (e) {
     logger.error(`Transcription failed for ${username}:`, e.message);
   } finally {
-    safeDeleteFile(wavPath, "processed WAV file");
-    safeDeleteFile(pcmPath, "processed PCM file");
+    safeDeleteFile(wavPath, "processed WAV file", logger);
+    safeDeleteFile(pcmPath, "processed PCM file", logger);
   }
 
   text = text.trim();
@@ -471,7 +452,7 @@ async function speak(connection, text, session = null) {
 
     ttsPlayer.on(AudioPlayerStatus.Idle, () => {
       clearSession();
-      safeDeleteFile(ttsPath, "TTS audio file");
+      safeDeleteFile(ttsPath, "TTS audio file", logger);
       resolve();
     });
 
