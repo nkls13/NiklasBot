@@ -29,6 +29,7 @@ const { SLASH_COMMANDS } = require("./lib/slashCommands");
 const { formatHelpMessage, formatSettingsMessage, formatCurrentPromptMessage, formatJoinMessage } = require("./lib/commandMessages");
 const { selectExpiredFiles } = require("./lib/audioCleanup");
 const { safeDeleteFile } = require("./lib/fileCleanup");
+const { getCooldownRemainingMs } = require("./lib/rateLimit");
 
 const logger = createLogger();
 // maybeRespondToAddress/checkForLull/speakWhenClear keep their raw console.*
@@ -571,7 +572,7 @@ client.on('interactionCreate', async interaction => {
     if (commandName === 'message-nikbot') {
       const now = Date.now();
       const lastUsed = textCooldowns.get(interaction.user.id) || 0;
-      const remaining = TEXT_COOLDOWN_MS - (now - lastUsed);
+      const remaining = getCooldownRemainingMs(lastUsed, now, TEXT_COOLDOWN_MS);
       if (remaining > 0) {
         await interaction.reply({ content: `Please wait ${(remaining / 1000).toFixed(1)}s before sending another message.`, ephemeral: true });
         return;
