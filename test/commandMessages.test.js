@@ -5,6 +5,8 @@ const {
   formatSettingsMessage,
   formatCurrentPromptMessage,
   formatJoinMessage,
+  formatPatienceSetMessage,
+  formatPromptUpdatedMessage,
 } = require("../lib/commandMessages");
 
 test("formatHelpMessage lists every command", () => {
@@ -52,4 +54,14 @@ test("formatJoinMessage converts lullThresholdMs to seconds", () => {
 test("formatJoinMessage handles a non-round seconds value", () => {
   const message = formatJoinMessage(12500);
   assert.ok(message.includes("~12.5s of dead air"));
+});
+
+test("formatPatienceSetMessage reports the configured seconds", () => {
+  const message = formatPatienceSetMessage(15);
+  assert.ok(message.includes("15s of dead air"));
+});
+
+test("formatPromptUpdatedMessage confirms the update", () => {
+  const message = formatPromptUpdatedMessage();
+  assert.ok(message.includes("Voice personality updated"));
 });

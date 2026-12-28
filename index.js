@@ -26,7 +26,7 @@ const { createLogger } = require("./lib/logger");
 const { formatShopMessage, formatFallbackMessage, formatUnavailableMessage } = require("./lib/fortniteShop");
 const { loadJsonMap, saveJsonMap } = require("./lib/jsonStore");
 const { SLASH_COMMANDS } = require("./lib/slashCommands");
-const { formatHelpMessage, formatSettingsMessage, formatCurrentPromptMessage, formatJoinMessage } = require("./lib/commandMessages");
+const { formatHelpMessage, formatSettingsMessage, formatCurrentPromptMessage, formatJoinMessage, formatPatienceSetMessage, formatPromptUpdatedMessage } = require("./lib/commandMessages");
 const { selectExpiredFiles } = require("./lib/audioCleanup");
 const { safeDeleteFile } = require("./lib/fileCleanup");
 const { getCooldownRemainingMs } = require("./lib/rateLimit");
@@ -695,14 +695,14 @@ client.on('interactionCreate', async interaction => {
     else if (commandName === 'setpatience') {
       const seconds = options.getInteger('seconds');
       setGuildSetting(guildId, 'lullThresholdMs', seconds * 1000);
-      await interaction.reply(`✅ Patience set to ${seconds}s of dead air before an unprompted comment, for this server`);
+      await interaction.reply(formatPatienceSetMessage(seconds));
     }
 
     else if (commandName === 'setprompt') {
       const prompt = options.getString('prompt');
       guildChangingPrompts.set(guildId, prompt);
       saveGuildPrompts();
-      await interaction.reply(`✅ Voice personality updated for this server`);
+      await interaction.reply(formatPromptUpdatedMessage());
     }
 
     else if (commandName === 'currentprompt') {
